@@ -670,7 +670,7 @@ function layoutTree(&$tree, $id, $x, &$y, $xstep, $ystep, &$positions) {
 function render(string $in, array $atoms, bool $fo, ?string $f, array $edges, array $closed_atoms ): string {
     $edgesTxt = edgesToText($edges, $atoms);
     if ($fo) {
-    $explainGraph = "Le graphe d’attaque est acyclique; selon QuadAttack, CERTAINTY(q) est exprimable en FO avec cet application.";
+    $explainGraph = "Le graphe d’attaque est acyclique; selon QuadAttack, CERTAINTY(q) est exprimable en FO avec l'application.";
     $cycleInfo = '';
 } else {
     $explainGraph = "Le graphe d’attaque contient un cycle; QuadAttack conclut que CERTAINTY(q) n’est pas exprimable en FO.";
@@ -883,3 +883,4 @@ $heightAttack = 340;
 
 </body>
 </html>
+
