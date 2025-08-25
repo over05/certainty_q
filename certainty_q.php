@@ -15,13 +15,30 @@
              pour une requête conjonctive booléenne sans auto jointure.
              Clés primaires simples ou composées autorisées.
 =====================================================================*/
+// ====================== Helpers mise en forme ======================
+function _quantify(string $kind, array $vars): string {
+    $vars = array_values(array_unique(array_filter($vars, fn($v)=>$v!=='')));
+    if (!$vars) return "";
+    return ($kind==='exists' ? "∃" : "∀") . implode(", ", $vars) . " ";
+}
+function _and_list(array $parts): string {
+    $parts = array_values(array_filter($parts, fn($s)=>$s!=="" && $s!=="true"));
+    if (!$parts) return "true";
+    return count($parts)==1 ? $parts[0] : implode(" ∧ ", $parts);
+}
+function _prime_of(string $v): string { return $v . "'"; }
+function _is_const_sym(string $sym, array $consts): bool {
+    // Est constante si listée dans $consts ou si littéral entre quotes 'a'
+    return in_array($sym, $consts, true) || preg_match("/^'.*'$/", $sym) === 1;
+}
 
 /*------------------------------------------------------------
   1. Routage (submit ➜ QuadAttack)
 ------------------------------------------------------------*/
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
-        $input = $_POST['query'] ?? '';
+        $input = $_POST['query'] ?? '';		
+		$GLOBALS['QC_CONSTS']=quoted_constants($input);
         $atoms = parseAtoms($input);
 		$cycleStr ="";
 
@@ -51,7 +68,7 @@ if (!hasAcyclicJoinTree($atoms)) {
 	}else{
         // — QuadAttack —
         [$edges, $isFO,$closed_atoms] = quadAttack($atoms);
-        $formula = $isFO ? makeFO($atoms) : null;
+        $formula = $isFO ? makeFO($atoms,$GLOBALS['QC_CONSTS']) : null;
 
         echo render($input, $atoms, $isFO, $formula, $edges,$closed_atoms );
 		}
@@ -81,48 +98,99 @@ function buildIntersectionGraph(array $atoms): array {
     return $adj;
 }
 
-/**
- * Construit un arbre d’intersection ("join tree") pour la requête.
- * Retourne un tableau d’arêtes : [index1, index2, [variables partagées],poids]
- */
+// ====================== Outils graphes ======================
+// (1) Arbre de jointure : edges = ['from'=>i,'to'=>j,'label'=>[vars partagées]]
 function buildJoinTree(array $atoms): array {
     $n = count($atoms);
+    if ($n <= 1) return [];
     $edges = [];
-
-    for ($i = 0; $i < $n; $i++) {
-        for ($j = $i + 1; $j < $n; $j++) {
-            $shared = array_intersect($atoms[$i]['vars'], $atoms[$j]['vars']);
+    for ($i=0;$i<$n;$i++) {
+        for ($j=$i+1;$j<$n;$j++) {
+            $shared = array_values(array_intersect($atoms[$i]['vars'], $atoms[$j]['vars']));
             if ($shared) {
-                $edges[] = [
-                    'from' => $i,
-                    'to' => $j,
-                    'vars' => $shared,
-                    'weight' => -count($shared)
-                ];
+                $edges[] = ['from'=>$i,'to'=>$j,'label'=>$shared,'weight'=>-count($shared)];
             }
         }
     }
-
-    usort($edges, function($a, $b) { return $a['weight'] <=> $b['weight']; });
-
-    $parent = [];
-    for ($i = 0; $i < $n; $i++) $parent[$i] = $i;
-
-    $find = function($parent, $i) { while ($parent[$i] != $i) $i = $parent[$i]; return $i; };
-
-    $tree = [];
-    foreach ($edges as $e) {
-        $a = $e['from'];
-        $b = $e['to'];
-        $pa = $find($parent, $a);
-        $pb = $find($parent, $b);
-        if ($pa != $pb) {
-            $tree[] = ['from' => $a, 'to' => $b, 'label' => $e['vars']];
-            $parent[$pb] = $pa;
-        }
-        if (count($tree) == $n - 1) break;
+    if (!$edges) throw new RuntimeException("Requête non connectée (aucune variable partagée).");
+    // Kruskal (poids négatif = plus de partage)
+    usort($edges, fn($a,$b)=>$a['weight']<=>$b['weight']);
+    $parent = range(0,$n-1);
+    $find = function($x) use (&$parent,&$find){ return $parent[$x]===$x?$x:($parent[$x]=$find($parent[$x])); };
+    $union = function($a,$b) use (&$parent,$find){ $ra=$find($a); $rb=$find($b); if($ra!==$rb) $parent[$rb]=$ra; };
+    $mst=[];
+    foreach($edges as $e){
+        $u=$e['from']; $v=$e['to'];
+        if($find($u)!==$find($v)){ $mst[]=['from'=>$u,'to'=>$v,'label'=>$e['label']]; $union($u,$v); if(count($mst)===$n-1) break; }
     }
-    return $tree;
+    if (count($mst)!==$n-1) throw new RuntimeException("Impossible de former un arbre de jointure.");
+    return $mst;
+}
+// adjacence dirigée pour le graphe d'attaque
+function _edges_to_adj(array $edges, int $n): array {
+    $adj = array_fill(0,$n,[]);
+    foreach ($edges as $e) { $adj[$e[0]][] = $e[1]; }
+    return $adj;
+}
+function _induced_attack(array $attack, array $subset): array {
+    $set = array_fill_keys($subset, true);
+    $ind = []; foreach ($subset as $u) $ind[$u] = [];
+    foreach ($subset as $u) foreach ($attack[$u] as $v) if (isset($set[$v])) $ind[$u][] = $v;
+    return $ind;
+}
+function _unattacked_set(array $attack, array $subset): array {
+    $deg = array_fill_keys($subset, 0);
+    foreach ($subset as $u) foreach ($attack[$u] as $v) if (isset($deg[$v])) $deg[$v]++;
+    $S=[]; foreach ($deg as $u=>$d) if ($d===0) $S[]=$u;
+    return $S;
+}
+function _tree_adj(array $joinTree, int $n): array {
+    $adj = array_fill(0,$n,[]);
+    foreach ($joinTree as $e) {
+        $adj[$e['from']][] = ['to'=>$e['to'], 'label'=>$e['label']];
+        $adj[$e['to']][]   = ['to'=>$e['from'], 'label'=>$e['label']];
+    }
+    return $adj;
+}
+function _path_edge_labels(array $joinTree, int $n, int $s, int $t): array {
+    if ($s===$t) return [];
+    $adj = _tree_adj($joinTree,$n);
+    $par = array_fill(0,$n,-1);
+    $par[$s]=$s;
+    $par_lab = array_fill(0,$n,[]);
+    $q = [$s];
+    while ($q) {
+        $u = array_shift($q);
+        if ($u===$t) break;
+        foreach ($adj[$u] as $e) {
+            if ($par[$e['to']]===-1) { $par[$e['to']]=$u; $par_lab[$e['to']]=$e['label']; $q[]=$e['to']; }
+        }
+    }
+    if ($par[$t]===-1) return [];
+    $labels=[];
+    for($v=$t;$v!==$s;$v=$par[$v]) $labels[] = $par_lab[$v];
+    return array_reverse($labels);
+}
+function _edge_label_between(array $joinTree, int $u, int $v): array {
+    foreach ($joinTree as $e) {
+        if (($e['from']===$u && $e['to']===$v) || ($e['from']===$v && $e['to']===$u)) return $e['label'];
+    }
+    return [];
+}
+function _first_cut_label(array $joinTree, array $Sset, int $n, int $j, int $g): array {
+    if ($j===$g) return [];
+    // BFS pour chemin j→g
+    $adj = array_fill(0,$n,[]);
+    foreach ($joinTree as $e){ $adj[$e['from']][]=$e['to']; $adj[$e['to']][]=$e['from']; }
+    $par = array_fill(0,$n,-1); $par[$j]=$j; $q=[$j];
+    while($q){ $u=array_shift($q); if($u===$g) break; foreach($adj[$u] as $v){ if($par[$v]===-1){ $par[$v]=$u; $q[]=$v; } } }
+    if ($par[$g]===-1) return [];
+    for($x=$g;$x!==$j;$x=$par[$x]){
+        $u=$par[$x]; $v=$x;
+        $uIn=isset($Sset[$u]); $vIn=isset($Sset[$v]);
+        if($uIn && !$vIn) return _edge_label_between($joinTree,$u,$v);
+    }
+    return [];
 }
 
 
@@ -277,8 +345,29 @@ function findIntersectionCycle(array $atoms): array {
     }
     return [];
 }
+/* Identifie les constantes dans la requete */
+function quoted_constants(string $s, bool $dedupe=true, bool $keep_quotes=false): array {
+    preg_match_all("/'((?:\\\\'|[^'])*)'/", $s, $m);
+    $vals = $keep_quotes ? $m[0] : $m[1];  // $m[1] = contenu sans quotes
 
+    if ($dedupe) {
+        $seen = [];
+        $out = [];
+        foreach ($vals as $v) {
+            if (!isset($seen[$v])) { $seen[$v] = 1; $out[] = $v; }
+        }
+        return $out;
+    }
+    return $vals;
+}
 
+/** Vrai si l'atome possède au moins une constante (entre quotes) en position non-clé. */
+function _has_nonkey_constant(array $atom): bool {
+    foreach ($atom['vars'] as $sym) {
+        if (preg_match("/^'.*'$/", $sym)) return true; // une constante dans 'vars' n'est jamais listée dans 'key'
+    }
+    return false;
+}
 
 /*------------------------------------------------------------
   2. Parsing – prise en charge des clés primaires composées
@@ -329,27 +418,22 @@ function quadAttack(array $atoms): array {
     return [$edges, $fo,$closed_atoms];
 }
 
-/**
- * Calcule la fermeture d'un atome (propagation des clés primaires composées).
- */
-function closure(array $atoms, int $idx): array {
-    $closure = $atoms[$idx]['key'];
+// ====================== Fermeture & graphe d'attaque ======================
+function closure(array $atoms, int $F, array $consts): array {
+    // Point fixe : C := key(F) ∪ consts ; si key(A) ⊆ C alors C := C ∪ vars(A)
+    $C = array_values(array_unique(array_merge($atoms[$F]['key'], $consts)));
     $changed = true;
-
     while ($changed) {
         $changed = false;
-        foreach ($atoms as $j => $atom) {
-            if ($j !== $idx && array_diff($atom['key'], $closure) === []) {
-                foreach ($atom['vars'] as $var) {
-                    if (!in_array($var, $closure)) {
-                        $closure[] = $var;
-                        $changed = true;
-                    }
-                }
+        foreach ($atoms as $i=>$A) {
+            if ($i===$F) continue;
+            if (empty(array_diff($A['key'], $C))) {
+                $add = array_values(array_diff($A['vars'], $C));
+                if ($add) { $C = array_merge($C,$add); $changed=true; }
             }
         }
     }
-    return $closure;
+    return array_values(array_unique($C));
 }
 
 // Fonction pour trouver le chemin entre deux atomes dans l'arbre de jointure
@@ -382,32 +466,26 @@ function findPath($start, $end, $joinTree, $visited = []) {
     return null;
 }
 
-
-function buildAttackGraph(array $atoms, array $joinTree): array {
-    $edges = [];
-	$closed_atoms = [];
+function buildAttackGraph(array $atoms, array $joinTree, array $consts = []): array {
     $n = count($atoms);
-    for ($i = 0; $i < $n; $i++) {
-        $closureF = closure($atoms, $i); // F+
-		$closed_atoms[$i] = $closureF;
-        for ($j = 0; $j < $n; $j++) {
-            if ($i == $j) continue;
-            $pathEdges = findPath($i, $j, $joinTree);
-            if ($pathEdges === null) continue;
-
-            $attaque = true;
-            foreach ($pathEdges as $edge) {
-                if (!array_diff($edge['label'], $closureF)) {
-                    $attaque = false;
-                    break;
-                }
+	$closed_atoms = [];
+    $edges = [];
+    for ($i=0;$i<$n;$i++) {
+        $Fplus = closure($atoms, $i, $consts);
+		$closed_atoms[$i] = $Fplus;
+        for ($j=0;$j<$n;$j++) if ($i!==$j) {
+            $labels = _path_edge_labels($joinTree,$n,$i,$j);
+            if (!$labels) continue;
+            $attack = true;
+            foreach ($labels as $L) {
+                $diff = array_values(array_diff($L, $Fplus));
+                if (!$diff) { $attack = false; break; } // une arête entièrement dans F+ ⇒ pas d'attaque
             }
-            if ($attaque) $edges[] = [$i, $j];
+            if ($attack) $edges[] = [$i,$j];
         }
     }
-    return [$edges,$closed_atoms];
+    return [$edges, $closed_atoms];
 }
-
 /**
  * Détection de cycle (DFS).
  */
@@ -427,6 +505,144 @@ function isAcyclic(array $edges, int $n): bool {
     return true;
 }
 
+// ============ Bloc d'alignement sur constantes (si cibles non-clé constants) ============
+/**
+ * Construit un bloc de la forme :
+ *   ∀Z ( G(L', Z) → ∧(Z_k = 'const_k') )
+ * si l'atome cible G possède des constantes sur des positions non-clé.
+ * - $atomG  : atome cible (rel, vars, key)
+ * - $Lprime : mapping des variables du label vers leurs versions primées, ex. ['y'=>"y'"]
+ * Renvoie "" si aucune constante non-clé n'est détectée.
+ */
+function _make_constancy_block(array $atomG, array $Lprime): string {
+    $Z = [];      // variables universelles z1, z2, ...
+    $Zat = [];    // arguments pour G dans l'antécédent (clé via L', autres via z*)
+    $eqs = [];    // égalités z* = 'const'
+    foreach ($atomG['vars'] as $i => $sym) {
+        if (isset($Lprime[$sym])) {
+            $Zat[] = $Lprime[$sym]; // clé par label primé
+        } else {
+            $z = "z".($i+1);
+            $Z[] = $z;
+            $Zat[] = $z;
+            if (preg_match("/^'.*'$/", $sym)) {
+                $eqs[] = $z . " = " . $sym;
+            }
+        }
+    }
+    if (empty($eqs)) return "";
+    $ante = $atomG['rel'] . "(" . implode(", ", $Zat) . ")";
+    $quantZ = _quantify('forall', $Z);
+    return $quantZ . "(" . $ante . " → " . _and_list($eqs) . ")";
+}
+
+// ====================== Réécriture FO (GroupingFo + implic.) ======================
+/*------------------------------------------------------------
+  4. Réécriture FO 
+------------------------------------------------------------*/
+
+
+function makeFO(array $atoms, array $consts = []): string {
+    $n = count($atoms);
+    $joinTree = buildJoinTree($atoms);
+    [$attackEdges, $_] = buildAttackGraph($atoms, $joinTree, $consts);
+    if (!isAcyclic($attackEdges, $n)) {
+        throw new RuntimeException("Graphe d’attaque cyclique → CERTAINTY(q) non FO-définissable.");
+    }
+    $attackAdj = _edges_to_adj($attackEdges, $n);
+
+	// degrés entrants initiaux (dans tout le graphe)
+	$origIndeg = array_fill(0, $n, 0);
+	for ($u=0; $u<$n; $u++) foreach ($attackAdj[$u] as $v) $origIndeg[$v]++;
+
+
+    $globExists = []; // collecte globale des ∃
+    $body = _grouping_fo($atoms, $joinTree, $attackAdj, $consts, array_keys($atoms), $globExists, $origIndeg);
+    $prefix = _quantify('exists', $globExists);
+    return $prefix ? $prefix . "(" . $body . ")" : $body;
+}
+function _grouping_fo(array $atoms, array $joinTree, array $attackAdj, array $V, array $atomIdxs, array &$globExists, array $origIndeg): string {
+    if (!$atomIdxs) return "true";
+
+    $subAttack = _induced_attack($attackAdj, $atomIdxs);
+    $S = _unattacked_set($subAttack, $atomIdxs);
+    if (!$S) throw new RuntimeException("Sous-graphe sans attaquant entrant (attendu DAG).");
+
+    $conj=[]; $guards=[]; $Vp=$V;
+
+    // (1) Écrire les relations du bloc courant (et collecter ∃ globales)
+    foreach ($S as $j) {
+        $a = $atoms[$j];
+		$emit = !($origIndeg[$j] > 0 && _has_nonkey_constant($a));
+        $args = [];
+        foreach ($a['vars'] as $v) {
+            if (_is_const_sym($v, $Vp)) { $args[] = $v; continue; }
+            if (!in_array($v, $Vp, true)) {
+				if ($emit) { $globExists[] = $v; }  // ∃ global seulement si on émet la relation 
+				$Vp[] = $v; 
+				}
+            $args[] = $v;
+        }		
+		if ($emit) {
+			$conj[] = $a['rel']."(".implode(", ", $args).")";
+		}        
+    }
+
+    // (2) Implications le long des attaques S -> remaining (avec bloc de constance si besoin)
+    $remaining = array_values(array_diff($atomIdxs, $S));
+    $Sset = array_fill_keys($S, true);
+    $n = count($atoms);
+
+    foreach ($S as $j) {
+        foreach ($attackAdj[$j] as $g) {
+            if (!in_array($g, $remaining, true)) continue;
+
+            $label = _first_cut_label($joinTree, $Sset, $n, $j, $g);
+            if (!$label) continue;
+
+            // label' : prime des variables du label
+            $Lprime = []; foreach ($label as $v) { $Lprime[$v] = _prime_of($v); }
+
+            // Antécédent : Rj(..., label' , ...)
+            $anteArgs = [];
+            foreach ($atoms[$j]['vars'] as $v) {
+                $anteArgs[] = $Lprime[$v] ?? $v;
+            }
+            $ante = $atoms[$j]['rel']."(".implode(", ", $anteArgs).")";
+
+            // Conséquent principal : ∃Yg G(label', Yg)
+            $Yg=[]; $consArgs=[];
+            foreach ($atoms[$g]['vars'] as $v) {
+                if (isset($Lprime[$v])) {
+                    $consArgs[] = $Lprime[$v]; // v'
+                } else {
+                    if (in_array($v, $atoms[$g]['key'], true) || _is_const_sym($v, $Vp)) {
+                        $consArgs[] = $v;       // clé/constante
+                    } else {
+                        $yp = _prime_of($v);    // non-clé → v'
+                        $Yg[] = $yp;
+                        $consArgs[] = $yp;
+                    }
+                }
+            }
+            $cons = $atoms[$g]['rel']."(".implode(", ", $consArgs).")";
+            $rhs_exists = _quantify('exists', $Yg) . "(" . $cons . ")";
+
+            // Bloc de constance additionnel si G a des constantes en non-clé
+            $const_block = _make_constancy_block($atoms[$g], $Lprime); // "" si rien
+            $rhs = $const_block ? "(" . $rhs_exists . " ∧ " . $const_block . ")" : $rhs_exists;
+
+            // Implication finale
+            $guards[] = _quantify('forall', array_values($Lprime)) . "(" . $ante . " → " . $rhs . ")";
+        }
+    }
+
+    // (3) Récursion
+    $phi_rest = _grouping_fo($atoms, $joinTree, $attackAdj, $Vp, $remaining, $globExists, $origIndeg);
+
+    // (4) Conjonction
+    return _and_list(array_merge($conj, $guards, [$phi_rest]));
+}
 
 /**
  * Détecte et liste tous les cycles dans le graphe d'attaque.
@@ -494,67 +710,6 @@ function findCycles(array $edges, int $n): array {
 
 
 
-/*------------------------------------------------------------
-  4. Réécriture FO 
-------------------------------------------------------------*/
-/**
- * Génère la réécriture FO pour q sans cycle.
- * Respecte les clés primaires multiples dans l’énoncé et dans les ∀/∃.
- */
-function makeFO(array $atoms): string {
-    // 4.1 Variables existentielles de la requête
-    $exist = [];
-    foreach ($atoms as $a) foreach ($a['vars'] as $v)
-        $exist[$v] = true;
-    $existList = implode(', ', array_keys($exist));
-    $body = [];
-    foreach ($atoms as $a)
-        $body[] = sprintf('%s(%s)', $a['rel'], implode(', ', $a['vars']));
-
-    // 4.3 Identification explicite des dépendances fonctionnelles implicites K(q \ {F})
-    $dependencies = [];
-    foreach ($atoms as $index => $F) {
-        $remainingAtoms = array_filter($atoms, fn($key) => $key !== $index, ARRAY_FILTER_USE_KEY);
-        $kqMinusF = [];
-        foreach ($remainingAtoms as $G) {
-            $keyG = $G['key']; // clé primaire de G
-            $varsG = $G['vars']; // variables de G
-            $kqMinusF[] = ['from' => $keyG, 'to' => $varsG];
-        }
-        $dependencies[$F['rel']] = $kqMinusF;
-    }
-    // $dependencies contient maintenant les ensembles K(q \ {F})
-
-    // 4.4 Parcours linéaire des atomes (chemin acyclique)
-    $univ = [];
-    $n = count($atoms);
-    for ($i = 0; $i < $n - 1; $i++) {
-        $parent = $atoms[$i];
-        $child  = $atoms[$i + 1];
-
-        $shared = $child['vars'][0]; // variable clé partagée
-        $sharedP = $shared . "'";    // renommage universel pour la variable partagée
-
-        // Antécédent : Parent(key, shared')
-        $pVarsPrime = $parent['vars'];
-        for ($j = 1; $j < count($pVarsPrime); $j++) {
-            $pVarsPrime[$j] = ($pVarsPrime[$j] === $shared) ? $sharedP : $pVarsPrime[$j]."'";
-        }
-        $antecedent = sprintf('%s(%s)', $parent['rel'], implode(', ', $pVarsPrime));
-        $childTuple = $child['vars'];
-        $childTuple[0] = $shared; // on conserve la clé initiale
-        for ($k = 1; $k < count($childTuple); $k++) {
-            $childTuple[$k] = $childTuple[$k] . "'";
-        }
-        $existsPart = sprintf('%s(%s)', $child['rel'], implode(', ', $childTuple));
-
-        $univ[] = "∀$sharedP ($antecedent → ∃" . implode(', ', array_slice($childTuple, 1)) . " ($existsPart))";
-    }
-
-    // 4.5 Formule finale assemblée
-    return '∃' . $existList . ' (' . implode(' ∧ ', array_merge($body, $univ)) . ')';
-}
-
 
 /*------------------------------------------------------------
   5. Helpers HTML & lecture française
@@ -566,7 +721,7 @@ function formHTML(): string {
     return '<form method="POST" class="mb-4">
       <label class="form-label">Requête q<br>
         <small class="text-muted">
-          (ex: Emp(eid, did; nom, age), Dept(did; mgr).<br>
+          (ex: Emp(eid; did), Dept(did; mgr).<br>
           Les attributs <b>avant</b> le point-virgule composent la clé primaire, sinon tous sont inclus dans celle-ci.)<br>		  
         </small>
       </label>
@@ -780,12 +935,12 @@ $widthJoin = 600;
 			  $atom = $atoms[$id];
 			  $label = svgAtomLabel($atom);
           ?>
-            <circle cx="<?=$pos['x']?>" cy="<?=$pos['y']?>" r="28" fill="<?=$isRoot ? '#0d6efd' : '#297af7'?>" stroke="#1852a5" stroke-width="3"/>
+            <circle cx="<?=$pos['x']?>" cy="<?=$pos['y']?>" r="38" fill="<?=$isRoot ? '#0d6efd' : '#297af7'?>" stroke="#1852a5" stroke-width="3"/>
             <text x="<?=$pos['x']?>" y="<?=$pos['y']+5?>" text-anchor="middle" fill="#fff" font-size="12" font-weight="<?=$isRoot ? 'bold' : 'normal'?>"><?=$label?></text>
           <?php endforeach; ?>
         </svg>
         <div class="text-end small mt-2 text-secondary">
-          Racine auto-détectée : <b><?=$tree[$root]['label']?></b>
+          Racine auto-détectée : <b><?=$tree[$root]['label']?></b>
         </div>
       </div>
 	  <?php endif; ?>
@@ -830,20 +985,19 @@ $heightAttack = 340;
               echo "<line x1='$startx' y1='$starty' x2='$endx' y2='$endy' stroke='#ff502a' stroke-width='4' marker-end='url(#arrow)'/>";
               // Label
               $lx = ($from['x']+$to['x'])/2;
-              $ly = ($from['y']+$to['y'])/2 - 12;
-              echo "<text x='$lx' y='$ly' font-size='14' fill='#b43e10' text-anchor='middle'>{$e['label']}</text>";
+              $ly = ($from['y']+$to['y'])/2 - 12;              
           }
           foreach ($positionsAttack as $id=>$pos) {
               //$label = $nodes[$id]['label'] ?? $id;
 			  $atom = $atoms[$id];
 			  $label = svgAtomLabel($atom);
-              echo "<circle cx='{$pos['x']}' cy='{$pos['y']}' r='28' fill='#e0591e' stroke='#b43e10' stroke-width='3'/>";
+              echo "<circle cx='{$pos['x']}' cy='{$pos['y']}' r='38' fill='#e0591e' stroke='#b43e10' stroke-width='3'/>";
               echo "<text x='{$pos['x']}' y='".($pos['y']+5)."' text-anchor='middle' fill='#fff' font-size='12'>$label</text>";
           }
           ?>
         </svg>
         <div class="text-end small mt-2 text-secondary">
-          Orientation : <b>flèches = attaque F &rarr; G</b>
+          Orientation : <b>flèches = attaque F &rarr; G</b>
         </div>
       </div>
 	  <?php endif; ?>
@@ -883,4 +1037,3 @@ $heightAttack = 340;
 
 </body>
 </html>
-
