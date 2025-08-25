@@ -641,7 +641,7 @@ function _grouping_fo(array $atoms, array $joinTree, array $attackAdj, array $V,
     $phi_rest = _grouping_fo($atoms, $joinTree, $attackAdj, $Vp, $remaining, $globExists, $origIndeg);
 
     // (4) Conjonction
-    return _and_list(array_merge($conj, $guards, [$phi_rest]));
+    return _and_list(array_merge($conj,[$phi_rest],$guards));
 }
 
 /**
